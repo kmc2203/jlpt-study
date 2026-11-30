@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write   # manifest.json 커밋
+  actions: read     # 아티팩트 조회 확인
   pages: write
   id-token: write
   issues: write     # 문제 풀 부족 알림
@@ -68,10 +69,47 @@ jobs:
 
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
+        id: upload
         with:
           path: _site
-      - id: deployment
+
+      # 업로드 직후 아티팩트 목록 API 에 반영되기까지 1초 미만~수십 초 걸릴 때가 있어,
+      # 바로 deploy-pages 를 부르면 'No artifacts named "github-pages"' 로 실패한다. 보일 때까지 기다린다.
+      - name: 아티팩트가 조회될 때까지 대기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 18); do
+            n=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '[.artifacts[]|select(.name=="github-pages")]|length' || echo 0)
+            if [ "$n" -ge 1 ]; then echo "아티팩트 확인 ($i번째 시도)"; exit 0; fi
+            echo "아티팩트 아직 안 보임 ($i/18), 10초 뒤 다시 확인"; sleep 10
+          done
+          echo "::warning::아티팩트가 목록에 보이지 않지만 배포를 시도합니다"
+
+      # 그래도 실패하면(일시적 API 오류) 간격을 두고 최대 3번 시도한다.
+      - id: deploy1
         uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: 재시도 전 대기 (1)
+        if: steps.deploy1.outcome == 'failure'
+        run: sleep 45
+      - id: deploy2
+        if: steps.deploy1.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: 재시도 전 대기 (2)
+        if: steps.deploy1.outcome == 'failure' && steps.deploy2.outcome == 'failure'
+        run: sleep 90
+      - id: deploy3
+        if: steps.deploy1.outcome == 'failure' && steps.deploy2.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - id: deployment
+        name: 배포 결과 확인
+        run: |
+          url="${{ steps.deploy3.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy1.outputs.page_url }}"
+          if [ -z "$url" ]; then echo "::error::Pages 배포가 3번 모두 실패했습니다"; exit 1; fi
+          echo "page_url=$url" >> "$GITHUB_OUTPUT"
 
       - name: 문제 풀 부족 알림 (남은 분량 7일 이하)
         if: github.event_name != 'push'
